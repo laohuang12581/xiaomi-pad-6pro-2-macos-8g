@@ -78,6 +78,8 @@ jobs:
     steps:
       - name: Free disk space
         run: |
+          xcrun simctl runtime delete all || true
+          sudo xcrun simctl runtime delete all || true
           sudo rm -rf /Users/runner/Library/Android /Library/Developer/CoreSimulator /usr/local/lib/android || true
           df -h
 
@@ -343,10 +345,14 @@ jobs:
             BUILD_DEVICE="$UNIXNU_DEVICE"
           fi
           export UNIXNU_DEVICE="$BUILD_DEVICE"
+          rm -rf uefi-sheng/Build "$WORK/boot/boot-8gb.img" "$WORK/boot/boot-12gb.img"
           (cd UniXNU && python3 "$BUILD_DEVICE/scripts/build-userdata-macos.py" --page-size "${{ inputs.page_size }}")
           rm -rf pack-work/base pack-stage
           mkdir -p pack-work/base pack-stage/edk2/BaseTools/Source pack-stage/edk2/MdePkg
-          cp "$WORK/boot/boot.img" "$WORK/boot/boot.json" "$WORK/payload/payload.img" "$WORK/payload/payload.json" pack-work/base/
+          ln -sf "$(pwd)/$WORK/boot/boot.img" pack-work/base/boot.img
+          ln -sf "$(pwd)/$WORK/boot/boot.json" pack-work/base/boot.json
+          ln -sf "$(pwd)/$WORK/payload/payload.img" pack-work/base/payload.img
+          ln -sf "$(pwd)/$WORK/payload/payload.json" pack-work/base/payload.json
           KC=$(find UniXNU/out/ipsw -name kernelcache.decompressed | head -n 1)
           [ -n "$KC" ] && [ -f "$KC" ] || { echo "error: kernelcache.decompressed not found" >&2; exit 1; }
           LIUQIN_RAM_GB="$LIUQIN_RAM_GB" python3 device/scripts/make-installer-pack.py "$WORK" \
@@ -356,9 +362,9 @@ jobs:
             --ipsw "$IPSW_URL" \
             --version "$VERSION" \
             pack-stage/pack
-          cp -R uefi-sheng/Mu_Basecore/BaseTools/Source/C pack-stage/edk2/BaseTools/Source/
-          cp -R uefi-sheng/Mu_Basecore/MdePkg/Include pack-stage/edk2/MdePkg/
           rm -f "$WORK/userdata/userdata-root.img"
+          tar -C uefi-sheng/Mu_Basecore/BaseTools/Source -cf - C | tar -C pack-stage/edk2/BaseTools/Source -xf -
+          tar -C uefi-sheng/Mu_Basecore/MdePkg -cf - Include | tar -C pack-stage/edk2/MdePkg -xf -
           df -h
 
       - name: Encrypt installer pack
