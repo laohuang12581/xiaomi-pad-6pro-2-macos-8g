@@ -230,6 +230,20 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
+# Install the liuqin UEFI overlay from BUILD_DEVICE (so LIUQIN_RAM_GB=8 copies
+# variants/8gb/MemoryMapLib.c) before unixnu release enters firmware.py, which
+# reads Resources/Configs/liuqin.toml prior to running [firmware] preflight.
+if [ -n "$UEFI_ARG" ] && [ -f "$BUILD_DEVICE/scripts/prepare-uefi-overlay.py" ]; then
+  case "$UEFI_ARG" in
+    /*) UEFI_DIR="$UEFI_ARG" ;;
+    *) UEFI_DIR=$(cd "$UEFI_ARG" && pwd) ;;
+  esac
+  UNIXNU_UEFI="$UEFI_DIR" UNIXNU_DEVICE="$BUILD_DEVICE" python3 "$BUILD_DEVICE/scripts/prepare-uefi-overlay.py"
+fi
+for d in "$ROOT"/out/feeds/mu_basecore-*; do
+  [ ! -e "$d/.git" ] || git -C "$d" checkout -q -- .
+done
+
 # Prepare the Data seed and signed root windows even when invoked directly.
 if [ -f "$BUILD_DEVICE/scripts/prepare-macos-install.py" ]; then
   python3 "$BUILD_DEVICE/scripts/prepare-macos-install.py" --page-size "$PAGE_SIZE_LABEL"

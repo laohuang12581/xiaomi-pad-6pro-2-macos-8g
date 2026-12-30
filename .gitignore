@@ -46,3 +46,5 @@ firmware/wcn7850/*.bin
 *.key
 .env
 local.toml
+/release/
+/out-8g/

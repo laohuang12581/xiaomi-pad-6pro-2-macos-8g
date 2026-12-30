@@ -3,6 +3,24 @@ name: liuqin macOS 27.3 build
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: Installer release version (X.Y.Z digits separated by dots)
+        type: string
+        default: "0.2.6"
+      ram_gb:
+        description: Target memory variant (8 or 12)
+        type: choice
+        options: ["8", "12"]
+        default: "8"
+      build_installer:
+        description: Build full installer.img (TurnipMetal + MiPadTools + pack + Linux installer)
+        type: boolean
+        default: true
+      runner:
+        description: GitHub-hosted macOS arm64 runner
+        type: choice
+        options: ["macos-26", "macos-15"]
+        default: "macos-26"
       core_ref:
         description: UniXNU core commit (the device patches need this one; later main commits conflict with 0004)
         type: string
@@ -12,24 +30,25 @@ on:
         type: choice
         options: ["16k", "4k"]
         default: "16k"
-      root_storage:
-        description: Also build the userdata root image (stays on the runner; too large for an artifact)
-        type: boolean
-        default: false
       export_boot:
         description: Upload boot.img as an artifact (private repository only)
         type: boolean
         default: true
       unique_chip_id:
-        description: Optional synthetic 8-hex-digit platform seed (default 00000001; never a physical device ID)
+        description: Optional synthetic 8-hex-digit platform seed when build_installer is false
+        type: string
+        default: ""
+      pack_run_id:
+        description: Optional existing workflow run ID providing liuqin-installer-pack (skips macOS build job)
         type: string
         default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: liuqin-macos-build-${{ github.ref }}-${{ inputs.page_size }}
+  group: liuqin-macos-build-${{ github.ref }}-${{ inputs.page_size }}-${{ inputs.ram_gb }}
   cancel-in-progress: false
 
 env:
@@ -38,10 +57,14 @@ env:
   HOMEBREW_NO_ENV_HINTS: 1
   UNIXNU_IPSW_JOBS: 16
   GITHUB_TOKEN: ${{ github.token }}
+  UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
   UNIXNU_DEVICE: ${{ github.workspace }}/device
   UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
   UNIXNU_IPSW_BUILD: 26C5035r
   UNIXNU_XNU_TARGET: macosx
+  UNIXNU_KERNELCACHE: ${{ github.workspace }}/UniXNU/out/ipsw/26C5035r/kernelcache.decompressed
+  LIUQIN_RAM_GB: ${{ inputs.ram_gb || '8' }}
+  IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
 
 defaults:
   run:
@@ -49,14 +72,25 @@ defaults:
 
 jobs:
   build:
-    runs-on: macos-26
+    if: ${{ inputs.pack_run_id == '' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /Users/runner/Library/Android /Library/Developer/CoreSimulator /usr/local/lib/android || true
+          df -h
+
       - name: Resolve build target
         id: refs
         env:
           INPUT_CORE_REF: ${{ inputs.core_ref }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          if ! [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: version must be X.Y.Z digits separated by dots (got '$INPUT_VERSION')" >&2
+            exit 2
+          fi
           resolve_ref() {
             local repo="$1" override="$2"
             if [ -n "$override" ]; then echo "$override"; return; fi
@@ -72,6 +106,7 @@ jobs:
             echo "core_ref=$CORE_REF"
             echo "cfg_dir=$CFG_DIR"
             echo "work_dir=UniXNU/out/liuqin/macos-27.3-26C5035r/$CFG_DIR"
+            echo "version=$INPUT_VERSION"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out device sources
@@ -93,12 +128,13 @@ jobs:
         working-directory: UniXNU
         run: |
           shopt -s nullglob
+          chmod +x ../device/scripts/*.sh ../device/installer/init ../device/installer/udhcpc.script
           for patch in ../device/patches/unixnu/*.patch; do
             echo "Applying $(basename "$patch")"
             git apply "$patch"
           done
-          # As scripts/package.sh: drivers/LiuqinGpu calls what gopframebuffer/0002 adds.
-          for set in adrenometal:AdrenoMetal gopframebuffer:GopFramebuffer; do
+          # As scripts/package.sh: apply AdrenoMetal, GopFramebuffer, AppleKeyStoreState, and DarwinBoot patches.
+          for set in adrenometal:AdrenoMetal gopframebuffer:GopFramebuffer applekeystorestate:AppleKeyStoreState darwinboot:DarwinBoot; do
             for patch in ../device/patches/"${set%%:*}"/*.patch; do
               echo "Applying ${set%%:*}/$(basename "$patch")"
               git -C "drivers/${set#*:}" apply "$PWD/$patch"
@@ -140,14 +176,16 @@ jobs:
           fi
           [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          echo "Selected Xcode: $XCODE_DEV"
 
       - name: Install host tools
         run: |
           brew install openssl@3 llvm lld mtools dtc nasm glslang shaderc spirv-tools \
-            blacktop/tap/ipsw unifdef zstd cmake ninja pkgconf rustup bison
+            blacktop/tap/ipsw unifdef zstd cmake ninja pkgconf rustup bison flex
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
+          FLEX_PREFIX=$(brew --prefix flex)
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
@@ -156,36 +194,194 @@ jobs:
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           {
             echo "CLANG_BIN=$TOOLCHAIN_DIR/"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
           } >> "$GITHUB_ENV"
+          {
+            echo "$LLVM_PREFIX/bin"
+            echo "$BISON_PREFIX/bin"
+            echo "$FLEX_PREFIX/bin"
+            echo "$HOME/.cargo/bin"
+          } >> "$GITHUB_PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           rustup run 1.98.0 rustc --version
+
+      - name: Restore TurnipMetal bundle cache
+        id: turnip-cache
+        if: inputs.build_installer
+        uses: actions/cache/restore@v4
+        with:
+          path: turnip-work/TurnipMetal.bundle
+          key: liuqin-turnip-v2-${{ hashFiles('device/userland/metal/**', 'device/drivers/LiuqinGpu/core/gpu_abi.h', 'device/scripts/build-turnip-metal.py') }}
+
+      - name: Build TurnipMetal
+        if: ${{ inputs.build_installer && steps.turnip-cache.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p turnip-work
+          python3 -m venv turnip-venv
+          turnip-venv/bin/pip install -q meson mako pyyaml packaging ply
+          PATH="$(pwd)/turnip-venv/bin:$PATH" python3 device/scripts/build-turnip-metal.py turnip-work --jobs 4
+          rm -rf turnip-work/mesa turnip-work/mesa-store turnip-work/llvm turnip-work/llvm-build turnip-work/llvm-tools turnip-work/compiler-objects turnip-work/driver-objects turnip-venv
+
+      - name: Save TurnipMetal bundle cache
+        if: ${{ inputs.build_installer && steps.turnip-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: turnip-work/TurnipMetal.bundle
+          key: liuqin-turnip-v2-${{ hashFiles('device/userland/metal/**', 'device/drivers/LiuqinGpu/core/gpu_abi.h', 'device/scripts/build-turnip-metal.py') }}
+
+      - name: Build MiPadTools
+        if: inputs.build_installer
+        run: |
+          bash device/scripts/build-status-app.sh status-app
+
+      - name: Restore installer data seed cache
+        id: seed-cache
+        if: inputs.build_installer
+        uses: actions/cache/restore@v4
+        with:
+          path: pack-work/seed
+          key: liuqin-seed-v2-26C5035r-ram${{ inputs.ram_gb }}-${{ hashFiles('device/scripts/make-installer-seed.py', 'device/configs/liuqin_macos_defconfig') }}
+
+      - name: Fetch IPSW images and build installer data seed
+        if: inputs.build_installer
+        run: |
+          set -euo pipefail
+          mkdir -p pack-work
+          cd UniXNU
+          ./unixnu defconfig liuqin_macos_defconfig -D ../device --os macos-27
+          ./unixnu ipsw fetch -D ../device --os macos-27
+          python3 - "$(pwd)" ../device ../pack-work/os_dmg.txt <<'PY'
+          import sys
+          from pathlib import Path
+          root, device, out_file = sys.argv[1:]
+          sys.path.insert(0, root + '/scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          context = Context(parser().parse_args(['ipsw', 'fetch', '-D', device, '--os', 'macos-27']))
+          source = Ipsw(context)
+          os_path = ''
+          for window in context.board['userdata']['windows']:
+              path = source.disk_image(window['component'])
+              if window['name'] == 'OS':
+                  os_path = str(path)
+              print('ready:', window['name'], path, flush=True)
+          if not os_path:
+              raise SystemExit('error: OS image path not resolved')
+          Path(out_file).write_text(os_path)
+          PY
+          cd ..
+          OS_DMG="$(cat pack-work/os_dmg.txt)"
+          [ -f "$OS_DMG" ] || { echo "error: resolved OS_DMG missing: $OS_DMG" >&2; exit 1; }
+          echo "OS_DMG=$OS_DMG"
+          if [ ! -f pack-work/seed/sizes.json ]; then
+            PYTHON_BIN="$(which python3)"
+            UUID=$(sed -n 's/^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="\([0-9A-F-]*\)"$/\1/p' device/configs/liuqin_macos_defconfig)
+            [ "${#UUID}" -eq 36 ] || { echo "error: missing Data volume UUID" >&2; exit 1; }
+            DATA_GIB=$(python3 device/scripts/liuqin_variant.py --ram "$LIUQIN_RAM_GB" --data-gib)
+            sudo "$PYTHON_BIN" UniXNU/scripts/make-macos-data-seed.py "$OS_DMG" pack-work/blank.dbr \
+              --gib "$DATA_GIB" --volume-uuid "$UUID" --skip-setup
+            sudo chown "$(id -u)" pack-work/blank.dbr
+            python3 device/scripts/make-installer-seed.py UniXNU "$OS_DMG" pack-work/blank.dbr pack-work/seed --from 24 --to 480
+            rm -f pack-work/blank.dbr
+          fi
+          df -h
+
+      - name: Save installer data seed cache
+        if: ${{ inputs.build_installer && steps.seed-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: pack-work/seed
+          key: liuqin-seed-v2-26C5035r-ram${{ inputs.ram_gb }}-${{ hashFiles('device/scripts/make-installer-seed.py', 'device/configs/liuqin_macos_defconfig') }}
 
       - name: Prepare installation
         working-directory: UniXNU
         env:
           UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+          UNIXNU_DATA_RAMDISK: ${{ inputs.build_installer && format('{0}/pack-work/seed/seed.dbr', github.workspace) || '' }}
         run: |
-          python3 ../device/scripts/prepare-macos-install.py --page-size "${{ inputs.page_size }}"
+          if [ "$LIUQIN_RAM_GB" = "8" ]; then
+            BUILD_DEVICE=$(python3 ../device/scripts/liuqin_variant.py --ram "$LIUQIN_RAM_GB" --prepare ../device/build/liuqin-device-${LIUQIN_RAM_GB}gb)
+          else
+            BUILD_DEVICE="$UNIXNU_DEVICE"
+          fi
+          export UNIXNU_DEVICE="$BUILD_DEVICE"
+          python3 "$BUILD_DEVICE/scripts/prepare-macos-install.py" --page-size "${{ inputs.page_size }}"
 
       - name: Build images
         working-directory: device
         env:
-          UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id || '00000001' }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.build_installer && '0000000000000002' || inputs.unique_chip_id || '00000001' }}
           UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+          UNIXNU_DATA_RAMDISK: ${{ inputs.build_installer && format('{0}/pack-work/seed/seed.dbr', github.workspace) || '' }}
+          LIUQIN_VERSION: ${{ steps.refs.outputs.version }}
+          LIUQIN_TURNIP_METAL: ${{ inputs.build_installer && format('{0}/turnip-work/TurnipMetal.bundle', github.workspace) || '' }}
+          LIUQIN_STATUS_APP: ${{ inputs.build_installer && format('{0}/status-app/build/MiPadTools.app', github.workspace) || '' }}
         run: |
           chmod +x scripts/package.sh
-          scripts/package.sh --os macos --page-size "${{ inputs.page_size }}" \
-            --gpu-backend m2v --uefi ../uefi-sheng
+          EXTRA=(--kernel-arg usb=4 --kernel-arg exec-log=1 --kernel-arg build-tag=a)
+          if [ -n "$LIUQIN_TURNIP_METAL" ] && [ -d "$LIUQIN_TURNIP_METAL" ]; then
+            EXTRA+=(--kernel-arg gpu-turnip=1)
+          fi
+          if [ -n "$UNIXNU_DATA_RAMDISK" ]; then
+            EXTRA+=(--data-ramdisk "$UNIXNU_DATA_RAMDISK")
+          fi
+          scripts/package.sh --ram "${LIUQIN_RAM_GB}gb" --os macos --page-size "${{ inputs.page_size }}" \
+            --gpu-backend m2v --uefi ../uefi-sheng "${EXTRA[@]}"
 
-      - name: Build root storage
-        if: inputs.root_storage
-        working-directory: UniXNU
+      - name: Build root storage and make installer pack
+        if: inputs.build_installer
         env:
           UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+          WORK: ${{ steps.refs.outputs.work_dir }}
+          VERSION: ${{ steps.refs.outputs.version }}
         run: |
-          python3 ../device/scripts/build-userdata-macos.py --page-size "${{ inputs.page_size }}"
+          set -euo pipefail
+          df -h
+          if [ "$LIUQIN_RAM_GB" = "8" ]; then
+            BUILD_DEVICE=$(python3 device/scripts/liuqin_variant.py --ram "$LIUQIN_RAM_GB" --prepare device/build/liuqin-device-${LIUQIN_RAM_GB}gb)
+          else
+            BUILD_DEVICE="$UNIXNU_DEVICE"
+          fi
+          export UNIXNU_DEVICE="$BUILD_DEVICE"
+          (cd UniXNU && python3 "$BUILD_DEVICE/scripts/build-userdata-macos.py" --page-size "${{ inputs.page_size }}")
+          rm -rf pack-work/base pack-stage
+          mkdir -p pack-work/base pack-stage/edk2/BaseTools/Source pack-stage/edk2/MdePkg
+          cp "$WORK/boot/boot.img" "$WORK/boot/boot.json" "$WORK/payload/payload.img" "$WORK/payload/payload.json" pack-work/base/
+          KC=$(find UniXNU/out/ipsw -name kernelcache.decompressed | head -n 1)
+          [ -n "$KC" ] && [ -f "$KC" ] || { echo "error: kernelcache.decompressed not found" >&2; exit 1; }
+          LIUQIN_RAM_GB="$LIUQIN_RAM_GB" python3 device/scripts/make-installer-pack.py "$WORK" \
+            --base pack-work/base \
+            --seed pack-work/seed \
+            --kernelcache "$KC" \
+            --ipsw "$IPSW_URL" \
+            --version "$VERSION" \
+            pack-stage/pack
+          cp -R uefi-sheng/Mu_Basecore/BaseTools/Source/C pack-stage/edk2/BaseTools/Source/
+          cp -R uefi-sheng/Mu_Basecore/MdePkg/Include pack-stage/edk2/MdePkg/
+          rm -f "$WORK/userdata/userdata-root.img"
+          df -h
+
+      - name: Encrypt installer pack
+        if: inputs.build_installer
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "error: ARTIFACT_KEY secret is required" >&2; exit 1; }
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+          mkdir -p pack-stage-enc
+          tar -C pack-stage -cf pack-stage.tar .
+          "$OPENSSL_BIN" enc -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -salt \
+            -pass env:ARTIFACT_KEY -in pack-stage.tar -out pack-stage-enc/pack-stage.tar.enc
+          rm -rf pack-stage.tar pack-stage
+
+      - name: Upload installer pack
+        if: inputs.build_installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-installer-pack
+          path: pack-stage-enc/
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Stage build reports (no images)
         if: always()
@@ -231,3 +427,97 @@ jobs:
               tail -n 35 "$f"
             fi
           done
+
+  installer:
+    needs: build
+    if: ${{ always() && inputs.build_installer && (needs.build.result == 'success' || inputs.pack_run_id != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Download installer pack
+        if: ${{ inputs.pack_run_id == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: liuqin-installer-pack
+          path: pack-stage-enc
+
+      - name: Download installer pack from existing run
+        if: ${{ inputs.pack_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACK_RUN_ID: ${{ inputs.pack_run_id }}
+        run: |
+          if ! [[ "$PACK_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "error: pack_run_id must be digits (got '$PACK_RUN_ID')" >&2
+            exit 2
+          fi
+          gh run download "$PACK_RUN_ID" -R "$GITHUB_REPOSITORY" -n liuqin-installer-pack -D pack-stage-enc
+
+      - name: Decrypt installer pack
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "error: ARTIFACT_KEY secret is required" >&2; exit 1; }
+          mkdir -p pack-stage
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 \
+            -pass env:ARTIFACT_KEY -in pack-stage-enc/pack-stage.tar.enc -out pack-stage.tar
+          tar -C pack-stage -xf pack-stage.tar
+          rm -rf pack-stage.tar pack-stage-enc
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu clang lld llvm device-tree-compiler zstd dpkg \
+            python3-fonttools make qemu-system-arm libssl-dev mtools dosfstools python3-cryptography lz4
+
+      - name: Run host checks
+        working-directory: device
+        run: |
+          chmod +x scripts/*.sh installer/init installer/udhcpc.script
+          python3 scripts/check-low-memory.py
+          python3 scripts/check-status.py
+          python3 scripts/check-start-menu.py
+          python3 scripts/check-start-touch.py
+          python3 scripts/check-start-stage.py
+          python3 - <<'PY'
+          import importlib.util, sys, tempfile
+          from pathlib import Path
+          sys.path[:0] = ['installer/tablet', 'scripts']
+          spec = importlib.util.spec_from_file_location('ci_check', 'scripts/check-installer.py')
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          with tempfile.TemporaryDirectory() as tmp:
+              mod.partitions(Path(tmp))
+          print('GPT partition checks: PASS')
+          PY
+
+      - name: Build and encrypt installer.img
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "error: ARTIFACT_KEY secret is required" >&2; exit 1; }
+          mkdir -p installer-artifact installer-enc
+          python3 device/scripts/build-installer.py \
+            --pack pack-stage/pack \
+            --edk2 pack-stage/edk2 \
+            --changes "0.2.6 + PR #18 8 GB 内存修复（支持 Apple 账户、默认快充、登录页屏幕键盘与改密码、天马/华星屏自动识别）" \
+            installer-artifact/installer.img
+          sha256sum installer-artifact/installer.img
+          cat installer-artifact/installer.json
+          tar -C installer-artifact -cf installer-artifact.tar .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -salt \
+            -pass env:ARTIFACT_KEY -in installer-artifact.tar -out installer-enc/installer-artifact.tar.enc
+          rm -rf installer-artifact.tar installer-artifact
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-macos-8gb-installer
+          path: installer-enc/
+          retention-days: 7
+          if-no-files-found: error
